@@ -130,12 +130,12 @@ Funções da biblioteca (`src/bibis/oled_ssd1306.h`):
 2. **Display OLED**
    - 128 x 64 pixels, monocromático (azul, branco ou amarelo/azul conforme o módulo)
    - Memória do SSD1306 em 8 páginas de 128 colunas; cada byte acende 8 pixels em pé
-   - Endereçamento horizontal (janela aberta pelos comandos 0x21 e 0x22): o texto vai direto para a memória do display
+   - Endereçamento por página (página e coluna em 3 bytes de comando): o texto vai direto para a memória do display
    - Bomba de carga interna ligada (o módulo só recebe VCC)
    - Fonte ASCII (0x20 a 0x7E) mais o símbolo de grau; sem acentos
 
 3. **Recursos do PIC (exemplo completo)**
-   - ROM: 2.417 bytes · RAM: 138 bytes
+   - ROM: 2.277 bytes · RAM: 138 bytes (biblioteca: 1.189 bytes, dos quais 480 são a fonte)
 
 ## 🌡️ Funcionamento
 

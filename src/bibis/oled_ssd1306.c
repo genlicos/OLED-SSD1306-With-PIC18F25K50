@@ -6,13 +6,14 @@
  * Descrição:
  * Implementação do display OLED 128x64 com SSD1306 pelo I2C, em modo texto.
  * A memória do SSD1306 (GDDRAM) tem 8 páginas de 128 colunas; cada byte
- * escrito acende 8 pixels em pé (bit 0 em cima). Com o endereçamento
- * horizontal (comando 0x20, 0x00), abre-se uma janela a partir da página e
- * da coluna (comandos 0x21 e 0x22) e os bytes seguintes vão para a direita,
- * passando para a página de baixo no fim da linha: um caractere da fonte
- * 5x7 são 5 bytes mais 1 de espaço. Toda transação I2C começa com o endereço e um byte de
- * controle: 0x00 = seguem comandos, 0x40 = seguem dados (datasheet SSD1306,
- * seção 8.1.5, I2C-bus Write data).
+ * escrito acende 8 pixels em pé (bit 0 em cima). Com o endereçamento por
+ * página (o padrão do SSD1306), posiciona-se a página e a coluna (3 bytes de
+ * comando) e os bytes seguintes vão para a direita: um caractere da fonte
+ * 5x7 são 5 bytes mais 1 de espaço. Toda transação I2C começa com o
+ * endereço e um byte de controle: 0x00 = seguem comandos, 0x40 = seguem
+ * dados (datasheet SSD1306, seção 8.1.5, I2C-bus Write data).
+ * Texto normal e letra grande saem da mesma rotina (escrever): na letra
+ * grande cada coluna da fonte tem a altura dobrada (dobrar) e vai duas vezes.
  *
  * Dependências:
  * - Biblioteca I2C do mikroC PRO for PIC (I2C1_*)
@@ -20,7 +21,7 @@
  *
  * Limitações:
  * - Apenas escrita (o SSD1306 no I2C não deixa ler a memória)
- * - Texto que passa da coluna 128 continua na linha de baixo
+ * - Texto que passa da coluna 128 volta ao começo da mesma linha
  *****************************************************************************/
 
 #include "oled_ssd1306.h"                                                       // Protótipos e endereço
@@ -40,7 +41,7 @@ const char OLED_INICIO[] = {
     0xD3, 0x00,                                                                 // Sem deslocamento vertical
     0x40,                                                                       // Linha 0 da memória no topo da tela
     0x8D, 0x14,                                                                 // Bomba de carga ligada (o módulo só recebe VCC)
-    0x20, 0x00,                                                                 // Endereçamento horizontal
+    0x20, 0x02,                                                                 // Endereçamento por página
     0xA1,                                                                       // Coluna 127 no SEG0: texto da esquerda para a direita
     0xC8,                                                                       // Varredura das linhas de baixo para cima (tela em pé)
     0xDA, 0x12,                                                                 // Pinos COM alternados (tela de 128x64)
@@ -153,6 +154,8 @@ const char FONTE_5X7[96 * 5] = {
     0x00, 0x06, 0x09, 0x09, 0x06                                                // 0x7F ° (grau)
 };
 
+static unsigned short grande;                                                   // 0 = texto 5x7; 1/2 = metade de cima/baixo 2x
+
 // Abre uma transação: endereço do display e byte de controle (comandos ou
 // dados). Devolve 0 se o display respondeu (ACK)
 static unsigned short comecar(char controle) {
@@ -171,49 +174,73 @@ static void comando(char c) {
     I2C1_Stop();                                                                // Fim da transação
 }
 
-// Abre a janela da memória a partir da página "pagina" (0 a 7) e da coluna
-// "x" (0 a 127) até o canto de baixo à direita
+// Põe o ponteiro da memória na página "pagina" (0 a 7), coluna "x" (0 a 127)
+// e já abre a transação de dados
 static void posicionar(unsigned short pagina, unsigned short x) {
     comecar(OLED_COMANDOS);                                                     // Seguem comandos
-    I2C1_Wr(0x21);                                                              // Faixa de colunas:
-    I2C1_Wr(x);                                                                 // de x
-    I2C1_Wr(OLED_LARGURA - 1);                                                  // até a 127
-    I2C1_Wr(0x22);                                                              // Faixa de páginas:
-    I2C1_Wr(pagina);                                                            // da página pedida
-    I2C1_Wr(OLED_LINHAS - 1);                                                   // até a 7
-    I2C1_Stop();                                                                // Fim da transação
+    I2C1_Wr(0xB0 | pagina);                                                     // Página (faixa de 8 pixels)
+    I2C1_Wr(x & 0x0F);                                                          // Coluna: 4 bits de baixo
+    I2C1_Wr(0x10 | (x >> 4));                                                   // Coluna: 4 bits de cima
+    I2C1_Stop();                                                                // Fim dos comandos
+    comecar(OLED_DADOS);                                                        // Seguem dados
 }
 
 // Posição do caractere c na fonte (o que ela não tem vira "?")
 static unsigned int indice_fonte(char c) {
+    unsigned int i;                                                             // Caractere a partir do espaço
+
     if(c == GRAU_CP1252) {                                                      // "°" escrito no fonte
         c = GRAU_FONTE;                                                         // Último desenho da fonte
     } else if(c < 0x20 || c > 0x7E) {                                           // Controle ou acentuado
         c = '?';                                                                // Sem desenho
     }
-    return (unsigned int)(c - 0x20) * 5;                                        // 5 bytes por caractere
+    i = c - 0x20;                                                               // 0 = espaço
+    return (i << 2) + i;                                                        // x 5 sem a multiplicação de 16 bits
 }
 
-// Dobra a altura de meia coluna da fonte: com metade = 0, os bits 0 a 3 de b
-// (parte de cima da letra), com metade = 1, os bits 4 a 7; cada bit vira 2
-static char dobrar(char b, unsigned short metade) {
+// Dobra a altura de meia coluna da fonte: na metade de cima, os bits 0 a 3
+// de b; na de baixo, os bits 4 a 7; cada bit vira 2
+static char dobrar(char b) {
     char r;                                                                     // Resultado (8 pixels)
     char mascara;                                                               // Par de bits da vez
-    unsigned short k;                                                           // Bit
 
-    if(metade) {                                                                // Parte de baixo da letra
+    if(grande == 2) {                                                           // Parte de baixo da letra
         b >>= 4;                                                                // Bits 4 a 7 vão para 0 a 3
     }
     r = 0;                                                                      // Começa apagado
-    mascara = 0x03;                                                             // Bits 0 e 1
-    for(k = 0; k < 4; k++) {                                                    // Cada bit de b
+    for(mascara = 0x03; mascara; mascara <<= 2) {                               // 4 pares de bits
         if(b & 1) {                                                             // Pixel aceso
             r |= mascara;                                                       // Acende os dois
         }
         b >>= 1;                                                                // Próximo bit
-        mascara <<= 2;                                                          // Próximo par
     }
     return r;                                                                   // Meia coluna dobrada
+}
+
+// Escreve "texto" a partir da página "pagina" e da coluna "x" numa transação
+// só: 5 colunas da fonte e 1 de espaço por caractere; com "grande", cada
+// coluna tem a altura dobrada e vai duas vezes
+static void escrever(unsigned short pagina, unsigned short x, char *texto) {
+    unsigned int i;                                                             // Início do caractere na fonte
+    unsigned short k;                                                           // Coluna do caractere (5 = espaço)
+    char v;                                                                     // 8 pixels da coluna
+
+    posicionar(pagina, x);                                                      // Onde começa
+    while(*texto) {                                                             // Até o fim do texto
+        i = indice_fonte(*texto++);                                             // Desenho do caractere
+        for(k = 0; k < 6; k++) {                                                // 5 colunas e o espaço
+            v = 0;                                                              // Espaço entre letras
+            if(k < 5) {                                                         // Coluna da fonte
+                v = FONTE_5X7[i + k];                                           // 7 pixels em pé
+            }
+            if(grande) {                                                        // Letra grande
+                v = dobrar(v);                                                  // Altura dobrada
+                I2C1_Wr(v);                                                     // Largura dobrada: vai duas vezes
+            }
+            I2C1_Wr(v);                                                         // Coluna
+        }
+    }
+    I2C1_Stop();                                                                // Fim da transação
 }
 
 // Apaga a tela: 8 páginas de 128 bytes em zero
@@ -223,7 +250,6 @@ void oled_limpar(void) {
 
     for(pagina = 0; pagina < OLED_LINHAS; pagina++) {                           // Cada página
         posicionar(pagina, 0);                                                  // Começo da página
-        comecar(OLED_DADOS);                                                    // Seguem dados
         for(x = 0; x < OLED_LARGURA; x++) {                                     // 128 colunas
             I2C1_Wr(0x00);                                                      // 8 pixels apagados
         }
@@ -252,51 +278,22 @@ unsigned short oled_iniciar(void) {
 }
 
 // Escreve "texto" na fonte 5x7 a partir da linha "linha" (1 a 8) e da coluna
-// "coluna" (1 a 21); a transação de dados é uma só para o texto todo
+// "coluna" (1 a 21)
 void oled_texto(unsigned short linha, unsigned short coluna, char *texto) {
-    unsigned int i;                                                             // Início do caractere na fonte
-    unsigned short k;                                                           // Coluna do caractere
-
-    posicionar(linha - 1, (coluna - 1) * 6);                                    // 6 pixels por caractere
-    comecar(OLED_DADOS);                                                        // Seguem dados
-    while(*texto) {                                                             // Até o fim do texto
-        i = indice_fonte(*texto++);                                             // Desenho do caractere
-        for(k = 0; k < 5; k++) {                                                // 5 colunas
-            I2C1_Wr(FONTE_5X7[i + k]);                                          // 7 pixels em pé
-        }
-        I2C1_Wr(0x00);                                                          // Coluna de espaço
-    }
-    I2C1_Stop();                                                                // Fim da transação
+    grande = 0;                                                                 // Tamanho normal
+    escrever(linha - 1, (coluna - 1) * 6, texto);                               // 6 pixels por caractere
 }
 
 // Escreve "texto" em letra grande (2x: 12 x 16 pixels) nas linhas "linha" e
-// "linha" + 1 (linha de 1 a 7), a partir da coluna grande "coluna" (1 a 10).
-// Cada linha da tela é uma passada: a de cima leva a metade de cima das
-// letras, a de baixo a outra metade
+// "linha" + 1 (linha de 1 a 7), a partir da coluna grande "coluna" (1 a 10):
+// a linha de cima leva a metade de cima das letras, a de baixo a outra
 void oled_texto_grande(unsigned short linha, unsigned short coluna,
                        char *texto) {
-    unsigned short metade;                                                      // 0 = linha de cima, 1 = de baixo
-    unsigned int i;                                                             // Início do caractere na fonte
-    unsigned short k;                                                           // Coluna do caractere
-    char v;                                                                     // Meia coluna dobrada
-    char *p;                                                                    // Caractere da vez
-
-    for(metade = 0; metade < 2; metade++) {                                     // Duas linhas da tela
-        posicionar(linha - 1 + metade, (coluna - 1) * 12);                      // 12 pixels por letra
-        comecar(OLED_DADOS);                                                    // Seguem dados
-        p = texto;                                                              // Do começo do texto
-        while(*p) {                                                             // Até o fim do texto
-            i = indice_fonte(*p++);                                             // Desenho do caractere
-            for(k = 0; k < 5; k++) {                                            // 5 colunas da fonte
-                v = dobrar(FONTE_5X7[i + k], metade);                           // Altura dobrada
-                I2C1_Wr(v);                                                     // Largura dobrada:
-                I2C1_Wr(v);                                                     // a coluna vai duas vezes
-            }
-            I2C1_Wr(0x00);                                                      // Duas colunas
-            I2C1_Wr(0x00);                                                      // de espaço
-        }
-        I2C1_Stop();                                                            // Fim da passada
-    }
+    coluna = (coluna - 1) * 12;                                                 // 12 pixels por letra
+    grande = 1;                                                                 // Metade de cima
+    escrever(linha - 1, coluna, texto);                                         // Linha de cima
+    grande = 2;                                                                 // Metade de baixo
+    escrever(linha, coluna, texto);                                             // Linha de baixo
 }
 
 // Barra horizontal na linha "linha" (1 a 8): moldura de 128 pixels cheia
@@ -305,7 +302,6 @@ void oled_barra(unsigned short linha, unsigned short valor) {
     unsigned short x;                                                           // Coluna
 
     posicionar(linha - 1, 0);                                                   // Começo da linha
-    comecar(OLED_DADOS);                                                        // Seguem dados
     for(x = 0; x < OLED_LARGURA; x++) {                                         // 128 colunas
         if(x < valor || x == 0 || x == OLED_LARGURA - 1) {                      // Cheia ou ponta
             I2C1_Wr(0x7E);                                                      // Pixels 1 a 6 acesos
@@ -326,18 +322,10 @@ void oled_contraste(unsigned short valor) {
 
 // Acende (1) ou apaga (0) a tela; apagada, a memória guarda a imagem
 void oled_ligar(unsigned short liga) {
-    if(liga) {                                                                  // Acender
-        comando(0xAF);                                                          // Display ligado
-    } else {                                                                    // Apagar
-        comando(0xAE);                                                          // Display em repouso
-    }
+    comando(0xAE | (liga & 1));                                                 // 0xAF ligado, 0xAE em repouso
 }
 
 // Cores invertidas (1: fundo aceso, letra apagada) ou normais (0)
 void oled_inverter(unsigned short inverte) {
-    if(inverte) {                                                               // Invertidas
-        comando(0xA7);                                                          // Pixel em 0 aceso
-    } else {                                                                    // Normais
-        comando(0xA6);                                                          // Pixel em 1 aceso
-    }
+    comando(0xA6 | (inverte & 1));                                              // 0xA7 invertidas, 0xA6 normais
 }
